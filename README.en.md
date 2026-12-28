@@ -15,13 +15,13 @@ On that page, scroll to **Assets** and click `SDVX-FPS-Unlock-v….zip`
 
 ## How to use
 
-**1. Close the game and extract the zip into the game folder** (the one containing `contents`), then double-click **`install.bat`**
+**1. Exit the game, the launcher and the spice2x settings window. Extract the zip into the game folder** (the one containing `contents`), then double-click **`install.bat`**.
 
 ![Put the extracted folder in the game folder and double-click install.bat](docs/images/install-folder.png)
 
 **2. Type your monitor's refresh rate and press Enter** (Enter alone = the highest refresh rate detected)
 
-The installer selects the patches in spice2x for you and, on portrait monitors, sets Monitor Refresh Rate.
+The installer selects the patches in spice2x. On portrait monitors it also sets Monitor Refresh Rate when it can verify fullscreen support. If warned that the launcher clears this value, enter `y` to let spice2x manage refresh rates.
 
 ![The installer lists the monitor's refresh rates; pressing Enter uses 300, selects the patches and turns on the knob fix](docs/images/installer.png)
 
@@ -49,9 +49,18 @@ Check the troubleshooting list below first. If that does not help, [file a bug](
 <summary><b>Still 120 FPS</b></summary>
 
 - Fully restart the game after installing.
-- Portrait monitor: if the installer says it will not set Monitor Refresh Rate, the monitor lacks that rate in the game's 1080×1920 fullscreen mode; pick one of the listed rates.
+- If the installer leaves Monitor Refresh Rate unchanged on a portrait display, pick a fullscreen rate from its list.
 - Monitor is landscape and your launcher rotates it only for the game: the installer goes by the last launch, so start the game once as usual, then run `install.bat` again (its "Last launch" line should say portrait).
 - V-Sync forced in the GPU driver: set it back to *Use the 3D application setting* in the NVIDIA Control Panel.
+
+</details>
+
+<details>
+<summary><b>Monitor Refresh Rate goes blank on every launch</b></summary>
+
+Quit the launcher completely (including the tray icon), close the game and settings, then run the latest `install.bat` and enter the desired rate. If asked to turn off **display compatibility mode**, enter `y` and reopen the launcher after installing. This affects both monitors. Run `restore.bat` to undo it. To keep compatibility mode, set the main refresh rate in the launcher.
+
+Check that the installer's “Display config” path matches the launcher's profile. After launching, search `contents\log.txt` for `force refresh rate`. For example, `120 => 170 Hz` means the fullscreen request changed to 170 Hz on that launch. Check the ESC menu for actual FPS.
 
 </details>
 
@@ -105,7 +114,7 @@ Enable **F4 → Options → Windowed** and keep the SDVX subscreen redraw option
 <details>
 <summary><b>How to uninstall</b></summary>
 
-Close the game, run **`restore.bat`** and confirm to go back to how things were before installing: the patch files are restored from their backups, and the frame rate patch selection, knob fix and Monitor Refresh Rate in spice2x get their old values back. Other settings you changed in F4 since (key bindings, other patches) are kept.
+Exit the game, launcher and settings window, run **`restore.bat`** and confirm. This restores patch files, FPS selections, the knob fix, Monitor Refresh Rate and any display compatibility mode changed by the installer. Later changes to key bindings and other patches in F4 are kept.
 
 To just go back to 120 FPS, you can also run `install.bat` again and enter 120.
 

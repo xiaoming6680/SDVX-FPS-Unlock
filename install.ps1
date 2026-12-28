@@ -84,7 +84,7 @@ $KnobSpecs = @'
 '@
 $BakSuffix = '.before-fps-unlock.bak'
 $SdvxBlockRe = '(?s)<game name="Sound Voltex">.*?</game>'
-$RefreshRe = '<option name="graphics-force-refresh" value="([^"]*)"\s*/>'
+$RefreshRe = '<option\b(?=[^>]*\sname="graphics-force-refresh")[^>]*\svalue="([^"]*)"[^>]*/>'
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Latin1 = [Text.Encoding]::GetEncoding(28591)
 $Utf8 = New-Object Text.UTF8Encoding $false
@@ -161,6 +161,47 @@ function Write-Text([string]$path, [string]$text) {
     $raw = [IO.File]::ReadAllBytes($path)
     $bom = $raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF
     [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $bom))
+}
+
+# Read just the ordinary scalar fields used by the bundled launcher. Do not reserialize config.toml.
+function Get-LauncherSection([string]$toml, [string]$name) {
+    [regex]::Match($toml, "(?ims)^[ \t]*\[$name\][ \t]*(?:#[^\r\n]*)?\r?\n.*?(?=^[ \t]*\[|\z)")
+}
+
+function Get-LauncherField([string]$section, [string]$key) {
+    [regex]::Match($section, ('(?im)^[ \t]*' + $key + '[ \t]*=[ \t]*(["'']?)([^"''#\s]*)\1[ \t]*(?:#[^\r\n]*)?(?=\r?$)'))
+}
+
+# The launcher can omit mainrefresh/subrefresh the next time it saves in normal mode.
+# On restore, put back only missing values, leaving other settings and the server list alone.
+function Set-LauncherMode([string]$toml, [string]$original = '') {
+    $display = Get-LauncherSection $toml 'Display'
+    $mode = (Get-LauncherField $display.Value 'compatibilitymode').Groups[2]
+    if (-not $mode.Success -or $mode.Value -notin 'true', 'false') { return $null }
+    $replacement = 'false'
+    if ($original) {
+        $old = (Get-LauncherSection $original 'Display').Value
+        $replacement = (Get-LauncherField $old 'compatibilitymode').Groups[2].Value
+        if ($replacement -ne 'true') { return $null }
+        $nl = if ($toml.Contains("`r`n")) { "`r`n" } else { "`n" }
+        foreach ($key in 'mainrefresh', 'subrefresh') {
+            $was = Get-LauncherField $old $key
+            if ($was.Success -and $display.Value -notmatch "(?im)^[ \t]*$key[ \t]*=") {
+                $toml = $toml.Insert($display.Index + $display.Length, "$nl$($was.Value)$nl")
+            }
+        }
+    }
+    $at = $display.Index + $mode.Index
+    $toml.Remove($at, $mode.Length).Insert($at, $replacement)
+}
+
+# Insert before </options>, including when the XML is written on one line.
+function Add-RefreshOption([string]$block, [string]$option) {
+    $end = [regex]::Match($block, '(?m)(?:^([ \t]*))?</options>')
+    if (-not $end.Success) { return $null }
+    $nl = if ($block.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $line = if ($end.Groups[1].Success) { "$($end.Groups[1].Value)    $option$nl" } else { $option }
+    $block.Insert($end.Index, $line)
 }
 
 if (-not ('SdvxDisplays' -as [type])) { Add-Type -TypeDefinition @'
@@ -306,8 +347,13 @@ function Restore-Refresh {
     $now = [regex]::Match($block.Value, $RefreshRe)
     $new = $block.Value
     if ($was.Success -and $now.Success) { $new = $new.Remove($now.Index, $now.Length).Insert($now.Index, $was.Value) }
-    elseif ($now.Success) { $new = ([regex]('\r?\n[ \t]*' + $RefreshRe)).Replace($new, '', 1) }  # the installer added the line
-    if ($new -ne $block.Value) { Write-Text $spiceXml ($text.Remove($block.Index, $block.Length).Insert($block.Index, $new)) }
+    elseif ($was.Success) { $new = Add-RefreshOption $new $was.Value }
+    elseif ($now.Success) { $new = ([regex]('(?:\r?\n[ \t]*)?' + $RefreshRe)).Replace($new, '', 1) }
+    if (-not $new) {
+        Warn '无法还原 Monitor Refresh Rate，已保留备份' 'Could not restore Monitor Refresh Rate. The backup was kept.'
+        return
+    }
+    if ($new -cne $block.Value) { Write-Text $spiceXml ($text.Remove($block.Index, $block.Length).Insert($block.Index, $new)) }
     Remove-Item -LiteralPath $bak
     $value = if ($was.Success -and $was.Groups[1].Value) { "$($was.Groups[1].Value) Hz" } else { T '未设置' 'not set' }
     Ok "已还原 Monitor Refresh Rate  $value" "Restored Monitor Refresh Rate  $value"
@@ -320,12 +366,15 @@ function Invoke-Restore {
     $dir = Join-Path $contents 'patches'
     $baks = @()
     if (Test-Path -LiteralPath $dir) { $baks += @(Get-ChildItem -LiteralPath $dir | Where-Object { $_.Name -like "*$BakSuffix" } | ForEach-Object { $_.FullName }) }
-    foreach ($f in @($managerFile, $spiceXml)) { if ($f -and (Test-Path -LiteralPath "$f$BakSuffix")) { $baks += "$f$BakSuffix" } }
+    foreach ($f in @($managerFile, $spiceXml, $launcherFile)) { if ($f -and (Test-Path -LiteralPath "$f$BakSuffix")) { $baks += "$f$BakSuffix" } }
     if (-not $baks.Count) {
         Ok '没有找到安装器留下的备份，不需要还原' 'No backups from the installer were found; nothing to restore'
         return
     }
-    Say '会用这些备份还原补丁文件，并把 spice2x 里的帧数补丁选择和 Monitor Refresh Rate 改回安装前；安装后你在 F4 里改的其他设置不受影响' 'These backups restore the patch files and put the frame rate patch selection and Monitor Refresh Rate in spice2x back to before installing; other settings you changed in F4 since are kept' 'DarkGray'
+    Say '会还原补丁文件、帧数补丁选择和 Monitor Refresh Rate。你在 F4 里改的其他设置会保留。' 'Restores patch files, frame rate selections and Monitor Refresh Rate. Other changes you made in F4 are kept.' 'DarkGray'
+    if ($launcherFile -and (Test-Path -LiteralPath "$launcherFile$BakSuffix")) {
+        Say '同时还原启动器的显示器兼容模式。' 'Also restores the launcher display compatibility mode.' 'DarkGray'
+    }
     foreach ($b in $baks) { Item (T '备份' 'Backup') $b }
     if (-not $Yes) {
         $ok = Ask '确定还原？(y/N)' 'Restore now? (y/N)'
@@ -334,8 +383,23 @@ function Invoke-Restore {
     $ids = @(Restore-PatchFiles)
     Restore-Selections $ids
     Restore-Refresh
+    if ($launcherFile -and (Test-Path -LiteralPath "$launcherFile$BakSuffix")) {
+        $old = [IO.File]::ReadAllText("$launcherFile$BakSuffix")
+        $restored = Set-LauncherMode $launcherText $old
+        if (-not $restored) {
+            Warn '无法还原启动器显示器兼容模式，已保留备份' 'Could not restore the launcher display compatibility mode. The backup was kept.'
+        } else {
+            Write-Text $launcherFile $restored
+            Remove-Item -LiteralPath "$launcherFile$BakSuffix"
+            Ok '已还原启动器的显示器兼容模式' 'Restored the launcher display compatibility mode'
+        }
+    }
     Write-Host ''
     Rule
+    if (@($baks | Where-Object { Test-Path -LiteralPath $_ }).Count) {
+        Warn '部分设置没有还原，请查看上面的提示。' 'Some settings were not restored. See the messages above.'
+        exit 10
+    }
     Write-Host ('  ' + (T '还原完成，重新启动游戏后生效' 'Restored. Restart the game for it to take effect')) -ForegroundColor Green
     Rule
 }
@@ -357,22 +421,54 @@ while (-not $contents) {
 }
 Ok "游戏目录  $contents" "Game folder  $contents"
 
-if (Get-Process -Name spice64 -ErrorAction SilentlyContinue) { Fail '游戏正在运行，请先关闭游戏。' 'The game is running. Close it first.' 3 }
+$root = Split-Path -Parent $contents
+$launcherExe = Join-Path $root 'launcher\LazyBootstrap.exe'
+$launcherFile = Join-Path $root 'config.toml'
+function Assert-SettingsClosed {
+    if (Get-Process -Name spice64,spicecfg -ErrorAction SilentlyContinue) { Fail '请先关闭游戏和 spice2x 设置窗口。' 'Close the game and the spice2x settings window first.' 3 }
+    if (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) { return }
+    # The launcher caches its display selection. If left open it can overwrite this install at launch.
+    foreach ($proc in @(Get-Process -Name LazyBootstrap -ErrorAction SilentlyContinue)) {
+        if (-not $proc.Path -or $proc.Path -eq $launcherExe) {
+            Fail '请完全退出启动器再运行，否则启动器可能把 Monitor Refresh Rate 改回旧值。' 'Close the launcher completely first. Otherwise it can overwrite Monitor Refresh Rate at launch.' 3
+        }
+    }
+}
+Assert-SettingsClosed
+$launcherText = ''
+if ((Test-Path -LiteralPath $launcherExe -PathType Leaf) -and (Test-Path -LiteralPath $launcherFile -PathType Leaf)) {
+    $launcherText = [IO.File]::ReadAllText($launcherFile)
+}
+if (-not $launcherText) { $launcherFile = $null }
+$useSystem = (Get-LauncherField (Get-LauncherSection $launcherText 'Setting').Value 'use-system-config').Groups[2].Value
+$launcherDisplay = (Get-LauncherSection $launcherText 'Display').Value
 
 # --- spice2x settings: the last launch's arguments in log.txt tell where the launcher keeps them
 $logArgs = ''
 $logFile = Join-Path $contents 'log.txt'
-if (Test-Path -LiteralPath $logFile) { $logArgs = (Get-Content -LiteralPath $logFile -TotalCount 60 -Encoding UTF8) -join "`n" }
+if (Test-Path -LiteralPath $logFile) { $logArgs = (Get-Content -LiteralPath $logFile -TotalCount 200 -Encoding UTF8) -join "`n" }
 function Find-Config([string]$flag, [string]$file) {
-    $m = [regex]::Match($logArgs, "(?m)^\s*-$flag\s+(.+?)\s*$")
-    $cands = @()
-    if ($m.Success) { $p = $m.Groups[1].Value.Trim('"'); $cands += $(if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $contents $p }) }
-    $cands += (Join-Path $contents $file), (Join-Path $env:APPDATA "spice2x\$file"), (Join-Path $env:APPDATA $file)
-    foreach ($c in $cands) { if (Test-Path -LiteralPath $c) { return (Resolve-Path -LiteralPath $c).Path } }
+    $m = [regex]::Match($logArgs, "(?m)^[ \t]*-$flag[ \t]+(.+?)[ \t]*$")
+    $globalPath = if ($flag -eq 'cfgpath') { Join-Path $env:APPDATA $file } else { Join-Path $env:APPDATA "spice2x\$file" }
+    $localPath = Join-Path $contents "lazy\$file"
+    if ($m.Success) {
+        # An explicit profile must never fall back to another installation when it is missing.
+        $p = $m.Groups[1].Value.Trim('"')
+        $cands = if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $contents $p }
+    } elseif ($useSystem -eq 'true') { $cands = $globalPath }
+    elseif ($useSystem -eq 'false') { $cands = $localPath }
+    elseif ($logArgs -match 'I:launcher: arguments:') { $cands = $globalPath }
+    else { $cands = $localPath, (Join-Path $contents $file), $globalPath, (Join-Path $env:APPDATA "spice2x\$file"), (Join-Path $env:APPDATA $file) }
+    foreach ($c in $cands) { if (Test-Path -LiteralPath $c -PathType Leaf) { return (Resolve-Path -LiteralPath $c).Path } }
     return $null
 }
 $spiceXml = Find-Config 'cfgpath' 'spicetools.xml'
 $managerFile = Find-Config 'patchcfgpath' 'spicetools_patch_manager.json'
+if ($spiceXml) { Item (T '显示配置' 'Display config') $spiceXml }
+$launcherXml = if ($useSystem -eq 'true') { Join-Path $env:APPDATA 'spicetools.xml' } else { Join-Path $contents 'lazy\spicetools.xml' }
+$launcherCompat = $spiceXml -eq $launcherXml -and
+                  (Get-LauncherField $launcherDisplay 'displayconfigure').Groups[2].Value -eq 'true' -and
+                  (Get-LauncherField $launcherDisplay 'compatibilitymode').Groups[2].Value -eq 'true'
 
 # restore works on any game version, so it runs before the version checks below
 if ($Restore) {
@@ -453,6 +549,36 @@ if ($spiceXml) {
     if (-not $sdvxBlock.Success) { $sdvxBlock = $null }
 }
 
+# A launcher may rotate the screen only for the game. A rate missing from today's mode
+# list is reusable only with evidence of a successful fullscreen launch on this monitor.
+# The arguments block alone includes both saved options and command-line values.
+function Get-PlayedRate($screen, $mode, [string]$log) {
+    if (-not $screen -or -not $mode -or $mode.Groups[1].Value -ne '1080' -or
+        $mode.Groups[2].Value -ne '1920' -or $mode.Groups[3].Value -ne '120') { return }
+    $tail = $log.Substring($mode.Index)
+    $force = [regex]::Match($tail, 'graphics::d3d9: force refresh rate: 120 => (\d{2,4}) Hz\b')
+    if (-not $force.Success) { return }
+    $hz = [int]$force.Groups[1].Value
+    if ($hz -lt $MinFps -or $hz -gt $MaxFps -or $screen.GameRates -contains $hz -or $screen.Rates -notcontains $hz) { return }
+    $tail = $tail.Substring($force.Index)
+    if ($tail -notmatch "GetMainDisplayRefreshRate = $hz(?:\.0+)?hz\b" -or
+        $tail -notmatch 'graphics::d3d9: WrappedIDirect3D(?:SwapChain|Device)9::Present\b') { return }
+
+    # DISPLAY1 can refer to another panel after docking. Check the recorded monitor model too.
+    $name = [regex]::Escape($screen.Name)
+    $device = [regex]::Match($log, "gpuinfo: device \d+ name\s*:\s*$name \((.+?)\) @ ")
+    if (-not $device.Success -or $device.Groups[1].Value -eq 'unknown') { return }
+    try {
+        $ids = Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction Stop
+        foreach ($id in $ids) {
+            if ($id.Active -and $id.UserFriendlyName -and
+                [Text.Encoding]::ASCII.GetString([byte[]]$id.UserFriendlyName).Trim([char]0) -eq $device.Groups[1].Value) {
+                return $hz
+            }
+        }
+    } catch { return }  # no reliable model information: use the enumerated modes only
+}
+
 # --- monitor detection
 $displays = @([SdvxDisplays]::Get())
 $mainName = $null
@@ -460,6 +586,7 @@ if ($sdvxBlock) {
     $m = [regex]::Match($sdvxBlock.Value, '<option name="mainmonitor" value="([^"]*)"')
     if ($m.Success -and $m.Groups[1].Value) { $mainName = $m.Groups[1].Value }
 }
+if (-not $mainName -and $logArgs -match '(?m)^[ \t]*-mainmonitor[ \t]+(\\\\\.\\DISPLAY\d+)[ \t]*$') { $mainName = $Matches[1] }
 $main = $displays | Where-Object { $mainName -and $_.Name -eq $mainName } | Select-Object -First 1
 if (-not $main) { $main = $displays | Where-Object { $_.Primary } | Select-Object -First 1 }
 if (-not $main) { $main = $displays | Select-Object -First 1 }
@@ -475,7 +602,8 @@ foreach ($d in $displays) {
 $portrait = $main -and $main.Height -gt $main.Width
 $lastMode = $null
 if (Test-Path -LiteralPath $logFile) {
-    $found = [regex]::Matches([IO.File]::ReadAllText($logFile, $Latin1), 'fullscreen display mode for adapter 0: Width: (\d+), Height: (\d+), RefreshRate: (\d+)')
+    $logText = [IO.File]::ReadAllText($logFile, $Latin1)
+    $found = [regex]::Matches($logText, 'fullscreen display mode for adapter 0: Width: (\d+), Height: (\d+), RefreshRate: (\d+)')
     if ($found.Count) { $lastMode = $found[$found.Count - 1] }
 }
 if ($lastMode) {
@@ -483,7 +611,14 @@ if ($lastMode) {
     Item (T '上次启动' 'Last launch') ('{0}x{1} @ {2} Hz  {3}' -f $lastMode.Groups[1].Value, $lastMode.Groups[2].Value, $lastMode.Groups[3].Value, $(if ($portrait) { T '（竖屏，垂直同步）' '(portrait, V-Sync)' } else { T '（横屏）' '(landscape)' }))
 }
 # portrait runs exclusive fullscreen at 1080x1920, so only that mode's refresh rates are usable there
-$gameRates = if ($main) { @($main.GameRates) } else { @() }
+$gameRates = @($main.GameRates | Where-Object { $_ })
+if ($lastMode -and $displays.Count -eq 1 -and $main.Name -eq $mainName) {
+    $played = Get-PlayedRate $main $lastMode $logText
+    if ($played) {
+        $gameRates = @($gameRates + $played | Sort-Object -Unique)
+        Item (T '上次全屏已用' 'Previously used in fullscreen') "$played Hz"
+    }
+}
 $okRates = if ($portrait -and $gameRates.Count) { $gameRates } elseif ($main) { @($main.Rates) } else { @() }
 if ($portrait) {
     Say '竖屏游戏会切到 1080x1920 全屏，下面是这个分辨率下支持的刷新率' 'Portrait: the game switches to 1080x1920 fullscreen; rates below are for that mode' 'DarkGray'
@@ -518,7 +653,7 @@ if ($main -and -not $supported) {
         # portrait runs with V-Sync: frames follow the monitor, Live2D timing follows the limiter
         Say '竖屏是垂直同步定帧数，实际帧数会和设定不一致，Live2D 角色动画会变快或变慢' 'Portrait mode uses V-Sync, so the real frame rate will differ and Live2D animations will run too fast or slow' 'Yellow'
         if ($main.Rates -contains $Fps) {
-            Say "$Fps Hz 只在桌面分辨率下有，1080x1920 全屏没有，所以不会设置 Monitor Refresh Rate（设了游戏会启动不了）" "$Fps Hz only exists at the desktop resolution, not in 1080x1920 fullscreen, so Monitor Refresh Rate is left alone (it would stop the game from starting)" 'Yellow'
+            Say "没有确认 1080x1920 全屏支持 $Fps Hz，不会设置 Monitor Refresh Rate" "Could not confirm $Fps Hz at 1080x1920. Monitor Refresh Rate will be left alone." 'Yellow'
         }
     } else {
         Say '帧数和刷新率对不上时画面会不顺滑或撕裂' 'A frame rate that does not match the refresh rate stutters or tears' 'Yellow'
@@ -528,6 +663,30 @@ if ($main -and -not $supported) {
         $ok = Ask '仍然继续？(y/N)' 'Continue anyway? (y/N)'
         if ($ok -notmatch '^[yY]') { Fail '已取消，请重新运行并填显示器支持的刷新率' 'Cancelled. Run again and enter a refresh rate your monitor supports' 8 }
     }
+}
+
+$newBlock = $null
+$newLauncher = $null
+if ($sdvxBlock -and $gameRates -contains $Fps) {
+    $block = $sdvxBlock.Value
+    $m = [regex]::Match($block, $RefreshRe)
+    if ($m.Success -and ($portrait -or $m.Groups[1].Value)) {
+        $value = $m.Groups[1]
+        $newBlock = $block.Remove($value.Index, $value.Length).Insert($value.Index, "$Fps")
+    } elseif (-not $m.Success -and $portrait) {
+        $newBlock = Add-RefreshOption $block "<option name=`"graphics-force-refresh`" value=`"$Fps`"/>"
+    }
+}
+if ($newBlock -and $launcherCompat) {
+    Warn '启动器的显示器兼容模式会在启动时清空 Monitor Refresh Rate。' 'The launcher clears Monitor Refresh Rate at startup in display compatibility mode.'
+    Say '关闭该模式后，主副屏刷新率由 spice2x 控制。不会修改 Windows 显示设置。' 'Turning it off lets spice2x control refresh rates for both monitors. This installer does not change Windows display settings.' 'Yellow'
+    if ($Yes -or (Ask '关闭启动器的显示器兼容模式并继续？(y/N)' 'Turn off display compatibility mode and continue? (y/N)') -match '^[yY]') {
+        $newLauncher = Set-LauncherMode $launcherText
+    }
+    if (-not $newLauncher) { Fail '已取消。保留兼容模式时，请在启动器里设置主屏刷新率。' 'Cancelled. To keep compatibility mode, set the main refresh rate in the launcher.' 8 }
+}
+if ($logArgs -match 'multiple values for -graphics-force-refresh, command line args take precedence: (\d+)' -and [int]$Matches[1] -ne $Fps) {
+    Warn "上次启动时命令行指定了 $($Matches[1]) Hz，优先于配置文件。请把启动参数 -graphics-force-refresh 也改成 $Fps 或移除。" "The last launch forced $($Matches[1]) Hz from the command line. Change -graphics-force-refresh to $Fps or remove it."
 }
 
 $Rates = @($Presets + $Fps | Sort-Object -Unique)
@@ -588,6 +747,11 @@ foreach ($p in $patches) {
 $knobOn = $knob -and $Fps -gt 120
 
 Step 3 '写入设置' 'Applying settings'
+Assert-SettingsClosed
+if (($newBlock -and [IO.File]::ReadAllText($spiceXml) -cne $xmlText) -or
+    ($newLauncher -and [IO.File]::ReadAllText($launcherFile) -cne $launcherText)) {
+    Fail '安装过程中显示配置有变动，请关闭启动器后重试。' 'Display settings changed during setup. Close the launcher and try again.' 3
+}
 Backup $patchFile
 [IO.File]::WriteAllText($patchFile, (ConvertTo-Json -InputObject $out.ToArray() -Depth 20), $Utf8)
 Ok '补丁文件已更新' 'Patch file updated'
@@ -633,37 +797,23 @@ if ($managerFile) {
     Warn '没找到 spice2x 的补丁设置（游戏还没启动过？），需要手动选择' 'spice2x patch settings not found (game never launched?); select the patches manually'
 }
 
-# --- Monitor Refresh Rate (-graphics-force-refresh): needed in portrait, kept in sync if already set.
-# It forces the game's 1080x1920 fullscreen mode to this rate, so it is only written when that mode exists;
-# otherwise the game fails to start.
-$refreshDone = $false; $refreshChanged = $false
-if ($sdvxBlock -and ($gameRates -contains $Fps)) {
-    $block = $sdvxBlock.Value
-    $m = [regex]::Match($block, $RefreshRe)
-    $newBlock = $null
-    if ($m.Success -and ($portrait -or $m.Groups[1].Value)) {
-        $newBlock = $block.Remove($m.Index, $m.Length).Insert($m.Index, "<option name=`"graphics-force-refresh`" value=`"$Fps`"/>")
-    } elseif (-not $m.Success -and $portrait -and $block -match '</options>') {
-        $newBlock = [regex]::Replace($block, '(\r?\n)(\s*)</options>', "`$1`$2    <option name=`"graphics-force-refresh`" value=`"$Fps`"/>`$1`$2</options>", 1)
-    }
-    if ($newBlock) {
-        if ($newBlock -ne $block) {
-            Backup $spiceXml
-            Write-Text $spiceXml ($xmlText.Remove($sdvxBlock.Index, $sdvxBlock.Length).Insert($sdvxBlock.Index, $newBlock))
-            $refreshChanged = $true
-        }
-        $refreshDone = $true
-        Ok "Monitor Refresh Rate  $Fps Hz" "Monitor Refresh Rate  $Fps Hz" 
-    }
-} elseif ($sdvxBlock -and $gameRates.Count) {
-    # a value the 1080x1920 mode lacks (e.g. written by an older installer) keeps the game from starting; clear it
-    $m = [regex]::Match($sdvxBlock.Value, '<option name="graphics-force-refresh" value="(\d+)"\s*/>')
-    if ($m.Success -and ($gameRates -notcontains [int]$m.Groups[1].Value)) {
-        $newBlock = $sdvxBlock.Value.Remove($m.Index, $m.Length).Insert($m.Index, '<option name="graphics-force-refresh" value=""/>')
+# The launcher may switch orientation or GPU. Never erase the old value based on
+# the current mode list. A supported target can replace it.
+$refreshChanged = $false
+if ($newBlock) {
+    if ($newBlock -cne $sdvxBlock.Value) {
         Backup $spiceXml
         Write-Text $spiceXml ($xmlText.Remove($sdvxBlock.Index, $sdvxBlock.Length).Insert($sdvxBlock.Index, $newBlock))
-        Warn "原来的 Monitor Refresh Rate（$($m.Groups[1].Value) Hz）在 1080x1920 下不可用，已清除" "The previous Monitor Refresh Rate ($($m.Groups[1].Value) Hz) does not exist at 1080x1920 and was cleared" 
+        $refreshChanged = $true
     }
+    if ($newLauncher) {
+        Backup $launcherFile
+        Write-Text $launcherFile $newLauncher
+        Ok '已关闭启动器的显示器兼容模式，restore.bat 可还原' 'Launcher display compatibility mode disabled. Use restore.bat to undo.'
+    }
+    Ok "Monitor Refresh Rate  $Fps Hz" "Monitor Refresh Rate  $Fps Hz"
+} elseif ($gameRates -notcontains $Fps -and ($portrait -or ($sdvxBlock -and $sdvxBlock.Value -match $RefreshRe -and $Matches[1]))) {
+    Warn "无法确认 1080x1920 全屏支持 $Fps Hz，Monitor Refresh Rate 保留原值。若游戏无法启动，请重新安装并选择支持的刷新率。" "Could not verify $Fps Hz at 1080x1920. Monitor Refresh Rate was left unchanged. If startup fails, reinstall with a supported rate."
 }
 
 Write-Host ''
@@ -678,7 +828,7 @@ if ($selected) {
     if ($knobOn) { Write-Host ('  ' + (T "再勾上 $KnobFixName（选曲界面旋钮修复）" "Also turn on $KnobFixName (menu knob fix)")) -ForegroundColor Green }
     Write-Host ('  ' + (T '然后点 Save，重启游戏' 'Then click Save and restart the game')) -ForegroundColor Green
 }
-if ($portrait -and -not $refreshDone -and ($gameRates -contains $Fps)) {
+if ($portrait -and -not $newBlock -and ($gameRates -contains $Fps)) {
     Say "竖屏显示器还要设：F4 -> Options -> Display -> Monitor -> Monitor Refresh Rate 填 $Fps，再重启游戏" "Portrait monitor: also set F4 -> Options -> Display -> Monitor -> Monitor Refresh Rate to $Fps and restart" 'Yellow'
 }
 if ($refreshChanged) {

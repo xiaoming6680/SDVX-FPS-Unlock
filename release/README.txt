@@ -7,15 +7,18 @@ https://github.com/xiaoming6680/SDVX-FPS-Unlock
 补丁只在游戏运行时写入内存，不修改任何游戏文件。实验性：个别动画可能变快，感觉不对就改回 120。
 
 安装
-1. 关闭游戏。
+1. 完全退出游戏、启动器（包括托盘）和 spice2x 设置窗口。
 2. 把本文件夹放进游戏根目录（含 contents 的那一层），双击 install.bat。
 3. 输入目标帧数后回车（直接回车用显示器最高刷新率）。
    尽量填安装器列出的、显示器支持的刷新率，不要用和显示器不符的帧数：不符时画面会不顺滑或撕裂，
    竖屏显示器上 Live2D 角色动画还会变快或变慢。
 4. 安装器会自动在 spice2x 里选好三个补丁，高于 120 帧时还会打开选曲界面旋钮修复（Knob Fix for High FPS），
-   竖屏显示器同时设好 Monitor Refresh Rate。直接启动游戏即可。想换帧数就重新运行 install.bat。
+   竖屏时确认全屏支持该刷新率后，安装器会设置 Monitor Refresh Rate。想换帧数就重新运行 install.bat。
+5. 若提示启动器会清空 Monitor Refresh Rate，输入 y 关闭显示器兼容模式，主副屏刷新率交给 spice2x 管理。
+   安装完成后重新打开启动器。要保留兼容模式，请在启动器里设置主屏刷新率。
 
-还原到安装前：关闭游戏，双击 restore.bat 并确认。安装后在 F4 里改的其他设置不受影响。
+要还原，请完全退出游戏、启动器和设置窗口，双击 restore.bat 并确认。安装器改过的显示器兼容模式也会还原。
+安装后在 F4 里改的其他设置不受影响。
 只想改回 120 帧：重新运行 install.bat 输入 120。
 改了帧数后启动不了：重新运行 install.bat 填 120。
 反馈问题请到项目主页提交 issue，并附上 contents\log.txt。
@@ -31,18 +34,22 @@ Patches are applied in memory at launch; no game files are modified. Experimenta
 may run faster. Switch back to 120 if gameplay feels off.
 
 Install
-1. Close the game.
+1. Exit the game, the launcher (including the tray icon) and the spice2x settings window.
 2. Put this folder in the game folder (the one containing "contents") and run install.bat.
 3. Type a target FPS and press Enter (Enter alone uses the monitor's highest refresh rate).
    Pick one of the refresh rates the installer lists; avoid frame rates that do not match your
    monitor. A mismatch stutters or tears, and on portrait monitors Live2D animations also run
    too fast or slow.
 4. The installer selects all three patches in spice2x, turns on the menu knob fix
-   (Knob Fix for High FPS) above 120 FPS and, on portrait monitors, sets Monitor Refresh Rate.
-   Just start the game. Re-run install.bat to change the frame rate.
+   (Knob Fix for High FPS) above 120 FPS and sets Monitor Refresh Rate on portrait monitors
+   when fullscreen support is verified. Run install.bat again to change the frame rate.
+5. If warned that the launcher clears Monitor Refresh Rate, enter y to turn off display
+   compatibility mode and let spice2x control both monitors. Reopen the launcher after installing.
+   To keep compatibility mode, set the main refresh rate in the launcher.
 
-Undo the install: close the game, run restore.bat and confirm. Other settings you changed in F4
-since installing are kept. To just go back to 120 FPS: re-run install.bat and enter 120.
+To undo the install, exit the game, launcher and settings window, run restore.bat and confirm.
+This restores any display compatibility change and keeps other F4 settings you edited later.
+To go back to 120 FPS, run install.bat again and enter 120.
 Game does not start after changing the frame rate: run install.bat again and enter 120.
 To report a problem, open an issue on the project page and attach contents\log.txt.
 See the project page for troubleshooting and details.
